@@ -1,30 +1,31 @@
 /**
- * dsl-vtt.js v5 — Fitness+ 字幕直译（多通道：totokens 中转站 + 智谱直连）
+ * dsl-vtt.js v6 — Fitness+ 字幕直译（OpenCode Go 直连多通道）
  *
  * 拦截 hls(-svod).itunes.apple.com 的 .webvtt 字幕分片，逐片翻译并注入中文。
- * 通道链：totokens(gpt-5.6-luna) → 智谱 glm-5.3-flash → 智谱 glm-4-flash（免费兜底）
- * - 额度/鉴权类错误立即跳过并标记 30 分钟，不做退避重试（避免拖死播放器）
+ * 通道链（同一 OpenCode Go 订阅额度，OpenAI 兼容 Chat Completions）：
+ *   glm-5.3-flash → gpt-5.6-luna → deepseek-v4.1-flash-fast
+ * - OpenCode Go 强制要求 x-opencode-session 请求头（缺失返回 400 MissingSessionID），
+ *   并要求非通用 SDK 的 User-Agent，此处固定使用本脚本专属标识
+ * - 额度/鉴权/订阅无效类错误立即跳过并标记 30 分钟，不做退避重试（避免拖死播放器）
  * - 缓存按分片 URL 存本机；模式 dsl_vtt_mode：zh = 纯中文（默认）| both = 双语 | off = 关闭
  */
 
-const ZP_KEY_BUILTIN = "3e9f3358728e4033881872133abb9b29.xOjyRjrLkoVnGTR7";   // 内置 Key（本机存储有 zp_key 时优先用本机）
-const TT_KEY_BUILTIN = "sk-f9a3834f49fad3e94602f35d253b23df6bc927748a8f2a171c7191d0e9f41059";  // totokens 中转站
-const ZP_KEY = ($persistentStore.read("zp_key") || "").trim() || ZP_KEY_BUILTIN;
-const TT_KEY = ($persistentStore.read("tt_key") || "").trim() || TT_KEY_BUILTIN;
-const ZP_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions";
-const TT_URL = "https://totokens.cc/v1/chat/completions";
+const OC_KEY_BUILTIN = "oc_sk_08eecc18c9aa_mSLpYPLNxqCwae1e4nH-f8TQe690BeWI";   // OpenCode Go Key（本机存储 oc_key 时优先用本机）
+const OC_KEY = ($persistentStore.read("oc_key") || "").trim() || OC_KEY_BUILTIN;
+const OC_URL = "https://opencode.ai/inference/go/openai/v1/chat/completions";
+const OC_UA = "fitness-subtitle-translator/2.0 (Loon)";   // OpenCode Go 不接受通用 SDK/HTTP 库 UA
+const OC_SESSION = "ses_fitness_subs_v29";                // OpenCode Go 会话路由与提示缓存标识（稳定即可）
 
-// 提供商链：中转站（译文质量最好）→ 智谱 5.3（需资源包）→ 智谱 4-flash（免费、4 秒级兜底）
-// totokens 实测所有模型名都路由到同一后端 gpt-5.6-sol，故只留一个入口；延迟 3~17 秒波动
+// 提供商链：实测三者 12 句/块均 1~5 秒、JSON 完整；glm-5.3-flash 质量最稳，后两个作故障切换
 const PROVIDERS = [
-    { id: "tt",     url: TT_URL, key: TT_KEY, model: "gpt-5.6-luna",  effort: "minimal", timeout: 14000 },
-    { id: "glm53",  url: ZP_URL, key: ZP_KEY, model: "glm-5.3-flash", effort: "low",     timeout: 16000 },
-    { id: "glm4",   url: ZP_URL, key: ZP_KEY, model: "glm-4-flash",   effort: "low",     timeout: 9000 }
+    { id: "glm53f", url: OC_URL, key: OC_KEY, model: "glm-5.3-flash",            effort: "minimal", timeout: 14000 },
+    { id: "luna56", url: OC_URL, key: OC_KEY, model: "gpt-5.6-luna",             effort: "minimal", timeout: 14000 },
+    { id: "dsv41f", url: OC_URL, key: OC_KEY, model: "deepseek-v4.1-flash-fast", effort: "minimal", timeout: 12000 }
 ];
 const FAILS = [];               // 本次执行的失败明细（屏幕诊断用）
-const DOWN_KEY = "zp_down_";        // 提供商不可用标记（30 分钟自愈，充值后自动恢复）
+const DOWN_KEY = "oc_down_";        // 提供商不可用标记（30 分钟自愈，额度重置后自动恢复）
 const DOWN_TTL = 30 * 60 * 1000;
-const VER = "v28";              // 版本号：升级时自动清空旧的通道禁用标记，避免历史污染
+const VER = "v29";              // 版本号：升级时自动清空旧的通道禁用标记，避免历史污染
 const TIMEOUT = 30000;                           // 保留：单次 LLM 超时兜底
 const CHUNK = 12;    // 并行翻译：每块句数（中转站偏慢，块小一点摊平延迟）
 const CONC  = 6;     // 并行翻译：并发数
@@ -156,8 +157,8 @@ const GLOSSARY = {
 const ROUTE_ZH = /[?&]dslzh=1/.test($request.url);
 const IS_ZH_TRACK = /[-_.](zh|cmn|yue)[-_]/i.test($request.url);
 const MODE = $persistentStore.read("dsl_vtt_mode") || "zh";   // zh=纯中文 | both=双语 | off=关闭
-if (!ZP_KEY) {
-    console.log("[VTT] 未设置智谱 Key（本机键 zp_key），放行原文");
+if (!OC_KEY) {
+    console.log("[VTT] 未设置 OpenCode Go Key（本机键 oc_key），放行原文");
     $done({});
 } else if (ROUTE_ZH) {
     main(true);
@@ -213,7 +214,7 @@ function main(zhTrack) {
     if (!uniq.length) { $done({}); return; }
 
     // 分片级缓存：同一分片 URL 只翻一次，存本机（v4 键）
-    const ckey = "vtt4_" + hash($request.url);
+    const ckey = "vtt5_" + hash($request.url);
     const cached = $persistentStore.read(ckey);
     if (cached) {
         try {
@@ -269,7 +270,7 @@ function finish(cues, cueLines, header, trans, lineIndex, eol, zhTrack, used) {
 (function resetDown() {
     try {
         if ($persistentStore.read("dsl_ver") === VER) return;
-        ["tt", "glm53", "glm4"].forEach(function (id) { $persistentStore.write("0", DOWN_KEY + id); });
+        ["glm53f", "luna56", "dsv41f"].forEach(function (id) { $persistentStore.write("0", DOWN_KEY + id); });
         $persistentStore.write(VER, "dsl_ver");
         console.log("[VTT] 版本更新至 " + VER + "，已重置通道标记");
     } catch (e) {}
@@ -308,7 +309,7 @@ function translateChunks(uniq, sys, cb) {
         finished = true;
         const filled = trans.filter(Boolean).length;
         console.log("[VTT] 翻译完成 " + filled + "/" + n + " 句 · 通道 " + (used || "无") + " · 耗时 " + Math.round((Date.now() - t0) / 1000) + "s");
-        if (filled === 0) notify("翻译失败", "所有通道都没返回结果，已放行英文原文。请检查额度或网络。");
+        if (filled === 0) notify("翻译失败", "所有通道都没返回结果，已放行英文原文。请检查 OpenCode Go 额度或网络。");
         cb(filled > 0 ? trans : null, used);
     }
 
@@ -360,24 +361,25 @@ function callLLM(p, sys, user, cb, attempt) {
         headers: {
             "Authorization": "Bearer " + p.key,
             "Content-Type": "application/json",
-            // 中转站走 Cloudflare，默认 UA 会被 403，伪装浏览器
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+            "User-Agent": OC_UA,
+            // OpenCode Go 必需：缺失会返回 400 MissingSessionID
+            "x-opencode-session": OC_SESSION
         },
         body: JSON.stringify({ model: p.model, messages: [ { role: "system", content: sys }, { role: "user", content: user } ], temperature: 0.2, reasoning_effort: p.effort, max_tokens: 2000 }),
         timeout: p.timeout || TIMEOUT
     }, function (err, resp, data) {
         const status = resp && resp.status;
         const body = typeof data === "string" ? data : "";
-        // 余额/资源包不足（1113 会以 429 返回）：标记 30 分钟并立刻换下一个，绝不退避等待
-        if (status === 429 && /1113|余额不足|资源包/.test(body)) {
+        // OpenCode Go 额度用尽（5 小时/每周/每月限额）以 429 返回：标记 30 分钟并立刻换下一个，绝不退避等待
+        if (status === 429 && /rate.?limit|limit|quota|insufficient|allowance|usage|exceeded/i.test(body)) {
             markDown(p.id);
-            fail(p.id, "1113无额度");
-            console.log("[VTT] " + tag + " 无可用资源包(1113)，标记 30 分钟并切换");
+            fail(p.id, "429限额");
+            console.log("[VTT] " + tag + " OpenCode Go 额度受限，标记 30 分钟并切换 · " + body.slice(0, 120));
             cb(null);
             return;
         }
         if (status === 429 && attempt < 1) {
-            // 真限流：等 3s 重试一次，仍失败就换下一个（快速失败，别拖住播放器）
+            // 瞬时限流：等 3s 重试一次，仍失败就换下一个（快速失败，别拖住播放器）
             console.log("[VTT] " + tag + " 限流 429，3s 后重试一次");
             setTimeout(function () { callLLM(p, sys, user, cb, attempt + 1); }, 3000);
             return;
@@ -386,7 +388,8 @@ function callLLM(p, sys, user, cb, attempt) {
             const why = status ? String(status) : (err && (err.error || err.message)) ? String(err.error || err.message) : "无响应";
             fail(p.id, why);
             console.log("[VTT] " + tag + " 失败: " + why + (body ? " · " + body.slice(0, 100) : ""));
-            if (status === 401 || status === 403) markDown(p.id);   // 鉴权/被墙类错误，短期跳过
+            // 401 Key 无效 / 403 无 Go 订阅（EntitlementError）/ MissingSessionID：短期跳过
+            if (status === 401 || status === 403 || status === 400 && /MissingSessionID/i.test(body)) markDown(p.id);
             cb(null);
             return;
         }
